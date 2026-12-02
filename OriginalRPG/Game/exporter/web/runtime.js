@@ -4,6 +4,12 @@ const finite = (v, name) => {
   if (!Number.isFinite(v)) throw new TypeError(`${name} must be finite`);
   return v;
 };
+// pybind11 float arguments: any number (NaN/inf included) or bool, anything else is a TypeError.
+const number = (v, name) => {
+  if (typeof v === 'boolean') return Number(v);
+  if (typeof v !== 'number') throw new TypeError(`${name} must be a number`);
+  return v;
+};
 const normalized = (x, y) => {
   const n = Math.hypot(x, y);
   return n ? { x: x / n, y: y / n } : { x: 0, y: 0 };
@@ -990,6 +996,19 @@ export class Game {
     this.followCamera();
   }
   vector(x = 0, y = 0) { return vector(x, y); }
+  // Loop::FLerp / Loop::VLerp (Python names FInterpTo / VInterpTo). Moves lhs toward rhs by
+  // clamp(speed * deltaTime, 0, 1) of the gap. lhs, rhs and the result are C++ floats, so every
+  // step is rounded to 32-bit with Math.fround to give the same numbers as desktop.
+  FInterpTo(lhs, rhs, speed, deltaTime) {
+    const a = Math.fround(number(lhs, 'FInterpTo lhs')), b = Math.fround(number(rhs, 'FInterpTo rhs'));
+    const v = number(speed, 'FInterpTo speed') * number(deltaTime, 'FInterpTo deltaTime');
+    const t = Math.fround(v < 0 ? 0 : 1 < v ? 1 : v); // std::clamp keeps NaN, like desktop
+    return Math.fround(a + Math.fround(Math.fround(b - a) * t));
+  }
+  VInterpTo(lhs, rhs, speed, deltaTime) {
+    if (lhs == null || rhs == null || typeof lhs.x !== 'number' || typeof rhs.x !== 'number') throw new TypeError('VInterpTo expects two Vec2 values');
+    return { x: this.FInterpTo(lhs.x, rhs.x, speed, deltaTime), y: this.FInterpTo(lhs.y, rhs.y, speed, deltaTime) };
+  }
   remove_collision(entity) {
     if (!(entity instanceof Entity) || entity.game !== this) throw new TypeError('Expected an entity belonging to this game');
     entity.collisionEnabled = false;
