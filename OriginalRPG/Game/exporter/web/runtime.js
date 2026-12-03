@@ -539,6 +539,8 @@ export class Game {
     // Script API state. The store and fonts outlive scene changes.
     this.fonts = new Map();
     this.currentFont = '';
+    // Loop::TypeWriterText state: one shared typewriter, restarted when the words change.
+    this.typeWriter = { initialized: false, message: '', characters: 0, timer: 0 };
     this.texts = [];
     this.ui = [];
     this.nextUIId = 1;
@@ -742,6 +744,28 @@ export class Game {
   }
   draw_text(text, x, y, size = 20, rgba = null) { this.queueText(text, x, y, size, rgba, false); }
   draw_text_world(text, x, y, size = 20, rgba = null) { this.queueText(text, x, y, size, rgba, true); }
+  // Loop::TypeWriterText (StringView.h TypeText): the first part of words, growing by
+  // type_speed characters per second as delta_time is added. Different words restart it;
+  // type_speed <= 0 shows everything at once. Counts characters (desktop counts UTF-8 bytes,
+  // which is the same for plain ASCII text).
+  get_type_writer(words, typeSpeed, deltaTime) {
+    if (typeof words !== 'string') throw new TypeError('get_type_writer: words must be a string');
+    const speed = Math.fround(number(typeSpeed, 'type_speed')), dt = number(deltaTime, 'delta_time');
+    const tw = this.typeWriter;
+    if (!tw.initialized || words !== tw.message) {
+      tw.message = words; tw.timer = 0; tw.characters = 0; tw.initialized = true;
+      tw.chars = Array.from(words);
+    }
+    const total = tw.chars.length;
+    if (speed <= 0 || tw.characters >= total) return words;
+    tw.timer += dt;
+    while (tw.timer >= 1 / speed) {
+      tw.characters++;
+      tw.timer -= 1 / speed;
+      if (tw.characters >= total) { tw.characters = total; break; }
+    }
+    return tw.chars.slice(0, tw.characters).join('');
+  }
   measure_text(text, size = 20) {
     this.ctx.font = this.cssFont(this.currentFont, size);
     return { x: this.ctx.measureText(String(text)).width, y: size };
