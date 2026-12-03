@@ -28,6 +28,12 @@ const keyCode = name => {
   return code;
 };
 const directions = [{ x: 0, y: -1 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 }];
+// Player::SetMovementStyle. ARCADE and CUSTOM keep a fixed camera; TOPDOWN and PLATFORMER follow the player.
+const PLAYER_STYLES = ['ARCADE', 'TOPDOWN', 'PLATFORMER', 'CUSTOM'];
+// Player::OnInput in CUSTOM mode: these define_key callbacks run every frame while the key is held, in this order.
+const CUSTOM_HELD_KEYS = ['KeyW', 'KeyS', 'KeyA', 'KeyD'];
+// Platformer jump keys (desktop: Space or W; the up arrow too on web).
+const JUMP_KEYS = ['Space', 'KeyW', 'ArrowUp'];
 
 // One asset bank per game, matching Loop::GetAsset and Assets::Add.
 export const AIMode = Object.freeze({ EMPTY: 'EMPTY', BASIC: 'BASIC', RANDOM: 'RANDOM', CHASE: 'CHASE' });
@@ -144,6 +150,20 @@ export class Entity {
     this.lastDirection = { x: 0, y: 1 };
     this.alive = true;
     this.style = data.style ?? 'TOPDOWN';
+    // Player platformer tuning and state (Player.h). Python reads/writes the snake_case ones.
+    this.jumpHeight = 48;
+    this.jumpTimeToApex = 0.35;
+    this.maxFallSpeed = 600;
+    this.fall_gravity_multiplier = 1.7;
+    this.jump_cut_multiplier = 0.45;
+    this.coyote_time = 0.10;
+    this.jump_buffer_time = 0.12;
+    this.velocity = { x: 0, y: 0 };
+    this.moveInputX = 0;
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    this.jumpReleased = false;
+    this.grounded = false;
     this.mode = data.ai?.mode ?? 'EMPTY';
     this.frame = 0;
     this.frameDirection = 1;
@@ -332,7 +352,19 @@ export class Entity {
   set_speed(speed) { if (finite(speed, 'speed') < 0) throw new RangeError('speed must be nonnegative'); this.speed = speed; }
   // Player::SetSpeedDebug: the editor's fast debug speed (debugSpeed = 500).
   set_debug_speed() { this.speed = 500; }
-  set_direction(x, y) { this.direction = normalized(finite(x, 'x'), finite(y, 'y')); }
+  set_direction(x, y) {
+    this.direction = normalized(finite(x, 'x'), finite(y, 'y'));
+    // Player::SetDirection also sets lastDirection (facing, ARCADE travel, raycast).
+    if (this.type === 'Player' && (x || y)) this.lastDirection = { x, y };
+  }
+  // Player.is_grounded (read-only): standing on something in PLATFORMER mode.
+  get is_grounded() { return this.grounded; }
+  // Player::SetPlatformerPhysics: values of 0 or less keep the current setting.
+  set_platformer_physics(jumpHeight, timeToApex, maxFall) {
+    if (finite(jumpHeight, 'jump_height') > 0) this.jumpHeight = jumpHeight;
+    if (finite(timeToApex, 'time_to_apex') > 0) this.jumpTimeToApex = timeToApex;
+    if (finite(maxFall, 'max_fall_speed') > 0) this.maxFallSpeed = maxFall;
+  }
   get_direction() { return { ...this.lastDirection }; }
 
 
@@ -376,8 +408,9 @@ export class Entity {
 
 
   set_style(style) {
-    if (!['TOPDOWN', 'ARCADE'].includes(style)) throw new Error('Web supports TOPDOWN and ARCADE');
+    if (!PLAYER_STYLES.includes(style)) throw new Error(`Unknown player style: ${style} (use ${PLAYER_STYLES.join(', ')})`);
     this.style = style;
+    if (style === 'PLATFORMER') { this.velocity = { x: 0, y: 0 }; this.direction = { x: 0, y: 0 }; }
   }
   set_movement_frames(...frames) {
     if (frames.length !== 8) throw new Error('Expected eight movement frame indices');
@@ -414,7 +447,11 @@ export class Entity {
     if (!['EMPTY', 'BASIC', 'RANDOM', 'CHASE'].includes(mode)) throw new Error(`Unknown AI: ${mode}`);
     this.mode = mode; this.aiIndex = 1; this.direction = mode === 'EMPTY' ? { x: 0, y: 0 } : { ...directions[1] };
   }
-  set_gravity(maximum) { if (maximum !== 0) throw new Error('Gravity requires the future PLATFORMER runtime'); }
+  // Desktop PLATFORMER turns core gravity off and runs its own (set_platformer_physics),
+  // so set_gravity has no effect there. Core gravity for other movement is not on web.
+  set_gravity(maximum) {
+    if (maximum !== 0 && !(this.type === 'Player' && this.style === 'PLATFORMER')) throw new Error('Web: set_gravity only works on a PLATFORMER player (use set_platformer_physics)');
+  }
   raycast(enabled = true) {
     this.lastRayTarget = enabled ? this.game.raycast(this) : null;
     if (this.lastRayTarget) this.lastRayTarget.on_action();
@@ -467,6 +504,9 @@ export class Game {
     this.userCameraScale = null;
     // Desktop cameras are centred on a world point (Camera::GetViewMatrix).
     this.cameraCenter = { x: 0, y: 0 };
+    // Loop::SetCameraPosition (game.set_camera_position). Holds in ARCADE, CUSTOM and
+    // no-player scenes; TOPDOWN and PLATFORMER follow the player instead. null = default.
+    this.userCameraCenter = null;
     this.step = scene.settings.fixedStep;
     this.images = new Map();
     this.assets = new Assets(this);
@@ -477,6 +517,9 @@ export class Game {
     this.bullets = [];
     this.keys = new Set();
     this.pressedKeys = [];
+    // Platformer jump edges, recorded from key events so a tap between two steps still counts.
+    this.jumpPressed = false;
+    this.jumpReleased = false;
     this.clicks = [];
     this.actions = 0;
     this.mouse = { x: 0, y: 0 };
@@ -623,10 +666,14 @@ export class Game {
       event.preventDefault();
       if (event.code === 'Space' && !event.repeat) this.actions++;
       if (defined && !event.repeat) this.pressedKeys.push(event.code);
+      if (JUMP_KEYS.includes(event.code) && !event.repeat) this.jumpPressed = true;
       this.keys.add(event.code);
     });
-    this.listen(window, 'keyup', event => { this.keys.delete(event.code); });
-    const reset = () => { this.keys.clear(); this.pressedKeys.length = 0; this.mouseHeld = false; this.clicks.length = 0; this.actions = 0; this.accumulator = 0; this.previous = null; };
+    this.listen(window, 'keyup', event => {
+      this.keys.delete(event.code);
+      if (JUMP_KEYS.includes(event.code) && !JUMP_KEYS.some(c => this.keys.has(c))) this.jumpReleased = true;
+    });
+    const reset = () => { this.keys.clear(); this.pressedKeys.length = 0; this.jumpPressed = false; this.jumpReleased = false; this.mouseHeld = false; this.clicks.length = 0; this.actions = 0; this.accumulator = 0; this.previous = null; };
     this.listen(window, 'blur', () => { reset(); this.audio.suspend(); });
     this.listen(this.canvas, 'blur', reset);
     this.listen(document, 'visibilitychange', () => { reset(); if (document.hidden) this.audio.suspend(); });
@@ -933,6 +980,7 @@ export class Game {
       this.camera = { x: 0, y: 0 };
       // Loop::ApplySceneChange: a scene without a player opens centred on the origin.
       this.cameraCenter = { x: 0, y: 0 };
+      this.userCameraCenter = null;
       this.pressedKeys.length = 0;
       this.sceneName = path;
       await this.loadScene(this.scenes.get(path));
@@ -993,6 +1041,14 @@ export class Game {
   set_camera_zoom(amount) {
     if (finite(amount, 'zoom') <= 0) throw new RangeError('Camera zoom must be above 0');
     this.userCameraScale = amount;
+    this.followCamera();
+  }
+  // Loop::SetCameraPosition: centre the camera on a world point. TOPDOWN and PLATFORMER
+  // follow the player again next frame (as on desktop); ARCADE, CUSTOM and scenes with
+  // no player keep this position until it is set again or the scene changes.
+  set_camera_position(x, y) {
+    this.userCameraCenter = { x: finite(x, 'x'), y: finite(y, 'y') };
+    this.cameraCenter = { ...this.userCameraCenter };
     this.followCamera();
   }
   vector(x = 0, y = 0) { return vector(x, y); }
@@ -1135,6 +1191,86 @@ export class Game {
     if (has('KeyW', 'ArrowUp')) return { x: 0, y: -1 };
     return this.player?.style === 'ARCADE' ? { ...this.player.lastDirection } : { x: 0, y: 0 };
   }
+  // Player::OnInput for each movement style.
+  playerInput(p) {
+    const has = (...codes) => codes.some(c => this.keys.has(c));
+    if (p.style === 'CUSTOM') {
+      // The script moves the player: direction starts at zero each frame, and held
+      // W/S/A/D run their define_key callbacks (which usually call set_direction).
+      p.direction = { x: 0, y: 0 };
+      for (const code of CUSTOM_HELD_KEYS) if (this.keys.has(code) && p.keyCallbacks.has(code) && p.live) p.on_key(code);
+      return;
+    }
+    if (p.style === 'PLATFORMER') {
+      if (this.jumpPressed) p.jumpBufferTimer = p.jump_buffer_time;
+      if (this.jumpReleased) p.jumpReleased = true;
+      const left = has('KeyA', 'ArrowLeft'), right = has('KeyD', 'ArrowRight');
+      p.moveInputX = left !== right ? (left ? -1 : 1) : 0;
+      // direction only drives the walk animation; platformerStep does the moving.
+      p.direction = { x: p.moveInputX, y: 0 };
+      if (p.moveInputX) p.lastDirection = { ...p.direction };
+      return;
+    }
+    p.direction = this.inputDirection();
+    if (p.direction.x || p.direction.y) p.lastDirection = { ...p.direction };
+  }
+  // Player::PlatformerStep: gravity, jump (coyote time, jump buffer, jump cut), then
+  // X and Y moved separately, stopping flush on solids, and a 1px ground probe.
+  platformerStep(p, dt) {
+    p.blockedBy = new Set();
+    dt = Math.min(dt, 1 / 30);
+    if (dt <= 0 || !p.live) return;
+    const gravity = 2 * p.jumpHeight / (p.jumpTimeToApex * p.jumpTimeToApex);
+    const jumpVelocity = 2 * p.jumpHeight / p.jumpTimeToApex;
+    const runSpeed = p.speed > 0 ? p.speed : 120;
+    p.velocity.x = p.moveInputX * runSpeed;
+    p.coyoteTimer = p.grounded ? p.coyote_time : Math.max(0, p.coyoteTimer - dt);
+    if (p.jumpBufferTimer > 0 && p.coyoteTimer > 0) {
+      p.velocity.y = -jumpVelocity;
+      p.jumpBufferTimer = 0; p.coyoteTimer = 0; p.grounded = false;
+    }
+    p.jumpBufferTimer = Math.max(0, p.jumpBufferTimer - dt);
+    if (p.jumpReleased && p.velocity.y < 0) p.velocity.y *= p.jump_cut_multiplier;
+    p.jumpReleased = false;
+    const g = p.velocity.y < 0 ? gravity : gravity * p.fall_gravity_multiplier;
+    p.velocity.y = Math.min(p.velocity.y + g * dt, p.maxFallSpeed);
+    // Solids: collision tiles and collidable generics (not event tiles, dead ones,
+    // the possessed generic or anything taken out with remove_collision).
+    const solids = [...this.solids];
+    for (const e of this.entities) {
+      if (e === p || !e.live || e.collisionEnabled === false || e.eventTile || e.pendingFrameCount || e === p.possessed) continue;
+      solids.push(bounds(e));
+    }
+    const EPS = 0.01;
+    const b = { ...bounds(p) };
+    let dx = p.velocity.x * dt;
+    if (dx !== 0) {
+      for (const o of solids) {
+        if (!(o.y < b.y + b.h - EPS && o.y + o.h > b.y + EPS)) continue;
+        if (dx > 0) { const gap = o.x - (b.x + b.w); if (gap >= -EPS && gap < dx) dx = Math.max(0, gap); }
+        else { const gap = (o.x + o.w) - b.x; if (gap <= EPS && gap > dx) dx = Math.min(0, gap); }
+      }
+    }
+    b.x += dx;
+    let dy = p.velocity.y * dt, landed = false, bonked = false;
+    for (const o of solids) {
+      if (!(o.x < b.x + b.w - EPS && o.x + o.w > b.x + EPS)) continue;
+      if (dy > 0) { const gap = o.y - (b.y + b.h); if (gap >= -EPS && gap < dy) { dy = Math.max(0, gap); landed = true; } }
+      else if (dy < 0) { const gap = (o.y + o.h) - b.y; if (gap <= EPS && gap > dy) { dy = Math.min(0, gap); bonked = true; } }
+    }
+    b.y += dy;
+    if (landed || bonked) p.velocity.y = 0;
+    let grounded = false;
+    if (p.velocity.y >= 0) {
+      for (const o of solids) {
+        if (!(o.x < b.x + b.w - EPS && o.x + o.w > b.x + EPS)) continue;
+        const gap = o.y - (b.y + b.h);
+        if (gap >= -0.5 && gap <= 1) { grounded = true; break; }
+      }
+    }
+    p.grounded = grounded;
+    p.x += dx; p.y += dy;
+  }
   move(e, dt, obstacles) {
     let hit = false;
     // Objects that stopped this move, kept until e's next move. Desktop lets a mover
@@ -1179,10 +1315,8 @@ export class Game {
       if (element.callback) this.invokeUI(element);
     }
     this.clicks.push(...worldClicks);
-    if (this.player?.live) {
-      this.player.direction = this.inputDirection();
-      if (this.player.direction.x || this.player.direction.y) this.player.lastDirection = { ...this.player.direction };
-    }
+    if (this.player?.live) this.playerInput(this.player);
+    this.jumpPressed = false; this.jumpReleased = false;
     this.mouseClicked = this.clicks.length > 0;
     for (const p of this.clicks.splice(0)) {
       // Player click is global, as in Player::OnInput. Generic click requires hit.
@@ -1190,7 +1324,11 @@ export class Game {
       const hit = [...this.entities].reverse().find(e => e.type === 'Generic' && e.live && !e.pendingFrameCount && e.contains_point(p));
       if (hit) hit.on_click();
     }
-    for (const code of this.pressedKeys.splice(0)) if (this.player?.live) this.player.on_key(code);
+    for (const code of this.pressedKeys.splice(0)) {
+      // CUSTOM fires W/S/A/D every held frame (playerInput), not again on the press.
+      if (this.player?.style === 'CUSTOM' && CUSTOM_HELD_KEYS.includes(code)) continue;
+      if (this.player?.live) this.player.on_key(code);
+    }
     while (this.actions > 0) {
       this.actions--;
       if (this.player?.live) { this.player.on_action(); this.player.raycast(); }
@@ -1201,6 +1339,7 @@ export class Game {
       // Spawned this frame: its on_start (and first on_update) run next frame.
       if (!e.script || e.script.started) this.invoke(e, 'on_update', null, dt);
       if (!e.live) continue;
+      if (e === this.player && e.style === 'PLATFORMER') { this.platformerStep(e, dt); e.animate(dt); continue; }
       const hit = this.move(e, dt, [...this.solids, ...this.entities]);
       if (hit && ['BASIC', 'RANDOM', 'CHASE'].includes(e.mode)) {
         e.aiIndex = e.mode === 'RANDOM' ? Math.floor(Math.random() * 4) : (e.aiIndex + 1) % 4;
@@ -1268,16 +1407,20 @@ export class Game {
   followCamera() {
     // Loop::MoveCamera: ARCADE uses camera scale 0.75 (world drawn 4/3 larger),
     // otherwise 1. A zoom set with game.set_camera_zoom always wins.
-    const arcade = this.player?.alive && this.player.style === 'ARCADE';
-    const cameraScale = this.userCameraScale ?? (arcade ? 0.75 : 1);
+    // CUSTOM uses the ARCADE camera (Player::canCameraFollow is false for both).
+    const style = this.player?.style;
+    const fixed = style === 'ARCADE' || style === 'CUSTOM';
+    const cameraScale = this.userCameraScale ?? (this.player?.alive && fixed ? 0.75 : 1);
     this.zoom = this.scene.settings.zoom / cameraScale;
-    if (this.player?.alive && this.player.style === 'TOPDOWN') {
+    if (this.player?.alive && (style === 'TOPDOWN' || style === 'PLATFORMER')) {
       const box = bounds(this.player);
       this.cameraCenter = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
-    } else if (this.player?.style === 'ARCADE') {
-      this.cameraCenter = { x: 200, y: 200 };
+    } else if (fixed) {
+      // set_camera_position wins over the default fixed point.
+      this.cameraCenter = this.userCameraCenter ? { ...this.userCameraCenter } : { x: 200, y: 200 };
     }
-    // No player: the camera stays where it was (the origin after a scene load).
+    // No player: the camera stays where it was (the origin after a scene load,
+    // or wherever set_camera_position put it).
     this.camera.x = this.cameraCenter.x - this.viewW / (2 * this.zoom);
     this.camera.y = this.cameraCenter.y - this.viewH / (2 * this.zoom);
   }

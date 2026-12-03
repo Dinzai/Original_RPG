@@ -199,10 +199,8 @@ def prepare_scene(root, raw, target, require):
             obj['script_language'] = language
         if kind == 'Player':
             style = obj.get('style', 'TOPDOWN')
-            if style not in ('TOPDOWN', 'ARCADE', 'PLATFORMER'):
+            if style not in ('TOPDOWN', 'ARCADE', 'PLATFORMER', 'CUSTOM'):
                 raise ExportError(f'Unknown player style: {style}')
-            if target == 'web' and style == 'PLATFORMER':
-                raise ExportError('Web PLATFORMER physics is not implemented; select TOPDOWN or ARCADE')
             obj['style'] = style
             frames = obj.get('movementFrames')
             if frames is None:
