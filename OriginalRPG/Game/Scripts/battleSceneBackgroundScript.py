@@ -172,10 +172,8 @@ class Behaviour:
             
                     
         if globals.turn >= 1:
-            self.timer += delta
-            characters = int(self.timer * self.characters_per_second)
-            characters = min(characters, len(self.message))
-            self.game.draw_text(self.message[:characters], 345, 525, 20, [31,0,29])
+            text = self.game.get_type_writer(self.message, 20, delta)
+            self.game.draw_text(text, 345, 525, 20, [31,0,29])
 
     def on_click(self):
         pass
